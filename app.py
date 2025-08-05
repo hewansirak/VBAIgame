@@ -1,6 +1,11 @@
 # Adventure Game
 import os
-os.environ['SDL_VIDEODRIVER'] = 'cocoa'  # Use native macOS window system
+import platform
+
+# Only set macOS-specific video driver on macOS
+if platform.system() == 'Darwin':  # macOS
+    os.environ['SDL_VIDEODRIVER'] = 'cocoa'  # Use native macOS window system
+
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = "hide"
 
 import pygame
@@ -28,9 +33,16 @@ print("[OpenAI] API key loaded successfully.")
 # Initialize Pygame with macOS specific settings
 pygame.init()
 display = (800, 600)
-pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 2)
-pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 1)
-pygame.display.set_mode(display, DOUBLEBUF|OPENGL)
+try:
+    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 2)
+    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 1)
+except pygame.error:
+    # Windows compatibility: set mode first, then attributes
+    pygame.display.set_mode(display, DOUBLEBUF|OPENGL)
+    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MAJOR_VERSION, 2)
+    pygame.display.gl_set_attribute(pygame.GL_CONTEXT_MINOR_VERSION, 1)
+else:
+    pygame.display.set_mode(display, DOUBLEBUF|OPENGL)
 screen = pygame.display.get_surface()
 
 # Set up the camera and perspective
