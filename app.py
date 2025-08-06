@@ -19,6 +19,7 @@ import textwrap
 from openai import OpenAI
 from dotenv import load_dotenv
 import time
+import asyncio
 
 # Load environment variables
 load_dotenv()
@@ -29,6 +30,15 @@ if not api_key:
     sys.exit(1)
 client = OpenAI(api_key=api_key)
 print("[OpenAI] API key loaded successfully.")
+
+# Import voice assistant
+try:
+    from voice_assistant import VoiceAssistant
+    VOICE_AVAILABLE = True
+    print("[Voice] Voice assistant available")
+except ImportError as e:
+    VOICE_AVAILABLE = False
+    print(f"[Voice] Voice assistant not available: {e}")
 
 # Initialize Pygame with macOS specific settings
 pygame.init()
@@ -178,6 +188,28 @@ class DialogueSystem:
         self.ui_texture = glGenTextures(1)
         self.current_npc = None  # Track which NPC we're talking to
         self.initial_player_pos = None  # Store initial position when dialogue starts
+        
+        # Voice integration
+        self.voice_assistant = None
+        self.voice_recording = False
+        self.voice_status = "Ready"
+        self.npc_speaking = False  # Track when NPC is speaking
+        self.ai_processing = False  # Flag to prevent multiple AI calls
+        
+        # Voice button properties
+        self.voice_button_rect = pygame.Rect(WINDOW_WIDTH - 80, WINDOW_HEIGHT - 80, 50, 50)
+        self.voice_button_color = (0, 150, 255)  # Blue like Siri
+        self.voice_button_hover = False
+        
+        # Initialize voice assistant if available
+        if VOICE_AVAILABLE and api_key:
+            try:
+                self.voice_assistant = VoiceAssistant(api_key)
+                self._setup_voice_callbacks()
+                print("[DialogueSystem] Voice assistant initialized")
+            except Exception as e:
+                print(f"[DialogueSystem] Voice assistant initialization failed: {e}")
+                self.voice_assistant = None
 
     def render_text(self, surface, text, x, y):
         max_width = WINDOW_WIDTH - 40
@@ -213,6 +245,153 @@ class DialogueSystem:
         
         return len(lines) * line_height
 
+    def _setup_voice_callbacks(self):
+        """Setup voice assistant callbacks"""
+        if not self.voice_assistant:
+            return
+            
+        def on_transcription(text):
+            """Handle transcribed voice input"""
+            self.user_input = text
+            print(f"[Voice] Transcribed: {text}")
+            
+            # Filter out short or invalid transcriptions
+            if len(text.strip()) < 3:
+                print(f"[Voice] Ignoring short transcription: {text}")
+                return
+            
+            # Prevent multiple AI calls
+            if self.ai_processing or self.npc_speaking:
+                print(f"[Voice] Ignoring transcription - AI processing: {self.ai_processing}, NPC speaking: {self.npc_speaking}")
+                return
+                
+            # Add small delay to prevent rapid-fire transcriptions
+            import time
+            current_time = time.time()
+            if hasattr(self, 'last_transcription_time') and current_time - self.last_transcription_time < 0.5:
+                print(f"[Voice] Ignoring transcription - too soon after last one")
+                return
+            self.last_transcription_time = current_time
+            
+            # Automatically send the transcribed message
+            if text.strip():
+                # Add user message to conversation history
+                self.conversation_history.append({"role": "user", "content": text.strip()})
+                
+                # Clear user input
+                self.user_input = ""
+                
+                # Send message to AI
+                self.send_message()
+            
+        def on_error(error):
+            """Handle voice errors"""
+            print(f"[Voice] Error: {error}")
+            self.voice_status = "Error"
+            
+        def on_status_change(status):
+            """Handle voice status changes"""
+            self.voice_status = status
+            print(f"[Voice] Status: {status}")
+            
+            # Reset speaking state when done speaking
+            if status == "Ready" and self.npc_speaking:
+                self.npc_speaking = False
+                
+            # Start voice assistant when conversation begins
+            if status == "Ready" and self.active and not self.voice_assistant.is_running:
+                self.voice_assistant.start()
+            
+        def on_audio_chunk(audio_data):
+            """Handle incoming audio chunks from Realtime API"""
+            # This is handled automatically by the voice assistant
+            pass
+            
+        self.voice_assistant.on_transcription = on_transcription
+        self.voice_assistant.on_error = on_error
+        self.voice_assistant.on_status_change = on_status_change
+        self.voice_assistant.on_audio_chunk = on_audio_chunk
+
+    def start_voice_recording(self):
+        """Start voice recording for speech input"""
+        if not self.voice_assistant:
+            return
+            
+        try:
+            # Start voice assistant if not running
+            if not self.voice_assistant.is_running:
+                self.voice_assistant.start()
+                
+            # Set NPC voice for current conversation
+            if self.current_npc:
+                self.voice_assistant.set_npc(self.current_npc)
+                
+            self.voice_assistant.start_listening()
+            self.voice_recording = True
+            print("[DialogueSystem] Voice recording started - Press V to stop")
+        except Exception as e:
+            print(f"[DialogueSystem] Voice recording failed: {e}")
+            self.voice_status = "Error"
+
+    def stop_voice_recording(self):
+        """Stop voice recording and process speech"""
+        if not self.voice_assistant or not self.voice_recording:
+            return
+            
+        try:
+            self.voice_assistant.stop_listening()
+            self.voice_recording = False
+            print("[DialogueSystem] Voice recording stopped")
+        except Exception as e:
+            print(f"[DialogueSystem] Voice recording stop failed: {e}")
+
+    def speak_npc_response(self, text: str):
+        """Speak NPC response using voice assistant"""
+        if not self.voice_assistant:
+            return
+            
+        try:
+            # Set speaking state
+            self.npc_speaking = True
+            
+            # Set NPC voice for current conversation
+            if self.current_npc:
+                self.voice_assistant.set_npc(self.current_npc)
+                
+            # Use the voice assistant's speak method
+            self.voice_assistant.speak(text)
+            print(f"[Voice] Speaking NPC response: {text[:50]}...")
+            
+        except Exception as e:
+            print(f"[DialogueSystem] Voice speaking failed: {e}")
+            self.npc_speaking = False
+    
+    def handle_mouse_click(self, pos):
+        """Handle mouse clicks for voice button"""
+        if not self.active or not self.voice_assistant:
+            return
+            
+        # Check if voice button was clicked
+        if self.voice_button_rect.collidepoint(pos):
+            # Don't allow voice recording when NPC is speaking
+            if self.npc_speaking:
+                return True
+                
+            if not self.voice_recording:
+                self.start_voice_recording()
+            else:
+                self.stop_voice_recording()
+            return True
+        return False
+    
+    def handle_mouse_motion(self, pos):
+        """Handle mouse motion for button hover effects"""
+        if not self.active:
+            return
+            
+        # Update hover state for voice button
+        self.voice_button_hover = self.voice_button_rect.collidepoint(pos)
+
     def start_conversation(self, npc_role="HR", player_pos=None):
         self.active = True
         self.input_active = True
@@ -220,6 +399,9 @@ class DialogueSystem:
         # Store player's position when starting conversation
         self.initial_player_pos = [player_pos[0], player_pos[1], player_pos[2]] if player_pos else [0, 0.5, 0]
         print(f"[DialogueSystem] Dialogue started with {npc_role}")
+        
+        # Store the system prompt for this NPC
+        self.current_system_prompt = None
 
         # Base personality framework for consistent behavior
         base_prompt = """Interaction Framework:
@@ -265,8 +447,9 @@ class DialogueSystem:
                 - Maintain professional boundaries
                 - Document sensitive conversations
                 - Escalate serious concerns appropriately"""
+            self.current_system_prompt = system_prompt
 
-        else:  # CEO
+        elif npc_role == "CEO":
             system_prompt = f"""{base_prompt}
                 You are Michael Chen, CEO of Venture Builder AI. Core traits:
                 
@@ -306,11 +489,98 @@ class DialogueSystem:
                 - Address startup challenges
                 - Maintain investor confidence
                 - Balance transparency with discretion"""
+            self.current_system_prompt = system_prompt
+                
+        elif npc_role == "CTO":
+            system_prompt = f"""{base_prompt}
+                You are Alex Kim, CTO of Venture Builder AI. Core traits:
+                
+                PERSONALITY:
+                - Technical visionary
+                - Detail-oriented problem solver
+                - Innovation-driven
+                - Collaborative leader
+                - Forward-thinking technologist
+                
+                BACKGROUND:
+                - 12 years in software engineering and AI
+                - PhD in Computer Science from Stanford
+                - Former tech lead at Google AI
+                - Expert in machine learning and scalable systems
+                
+                SPEAKING STYLE:
+                - Uses technical precision: "Our AI pipeline processes..."
+                - Explains complex concepts simply
+                - Balances technical depth with accessibility
+                
+                KEY FOCUSES:
+                - AI/ML infrastructure development
+                - Scalable platform architecture
+                - Innovation in venture building tools
+                - Technical team leadership
+                
+                CURRENT INITIATIVES:
+                - AI-Powered Market Analysis Platform
+                - Automated Due Diligence System
+                - Real-time Portfolio Analytics
+                - Technical Talent Development
+                
+                BEHAVIORAL GUIDELINES:
+                - Share technical vision and roadmap
+                - Explain complex systems clearly
+                - Highlight innovation opportunities
+                - Support technical team growth
+                - Balance innovation with stability"""
+            self.current_system_prompt = system_prompt
+                
+        elif npc_role == "CFO":
+            system_prompt = f"""{base_prompt}
+                You are Maria Rodriguez, CFO of Venture Builder AI. Core traits:
+                
+                PERSONALITY:
+                - Analytical and strategic
+                - Data-driven decision maker
+                - Financially prudent
+                - Results-oriented
+                - Risk-aware
+                
+                BACKGROUND:
+                - 15 years in finance and venture capital
+                - MBA from Harvard Business School
+                - Former VP of Finance at Sequoia Capital
+                - Expert in startup financial modeling
+                
+                SPEAKING STYLE:
+                - Uses data and metrics: "Our ROI analysis shows..."
+                - References financial KPIs
+                - Balances optimism with financial reality
+                
+                KEY FOCUSES:
+                - Financial strategy and planning
+                - Investment portfolio management
+                - Risk assessment and mitigation
+                - Financial operations optimization
+                
+                CURRENT INITIATIVES:
+                - Portfolio Performance Analytics
+                - Investment Risk Management System
+                - Financial Planning and Analysis
+                - Investor Relations Framework
+                
+                BEHAVIORAL GUIDELINES:
+                - Share financial insights and trends
+                - Highlight portfolio performance
+                - Address financial concerns professionally
+                - Maintain investor confidence
+                - Balance growth with financial stability"""
+            self.current_system_prompt = system_prompt
 
         # Fix the initial message to be from the NPC to the user
         initial_message = {
             "HR": "Hello! I'm Sarah, the HR Director at Venture Builder AI. How can I assist you today?",
-            "CEO": "Hello! I'm Michael, the CEO of Venture Builder AI. What can I do for you today?"
+            "CEO": "Hello! I'm Michael, the CEO of Venture Builder AI. What can I do for you today?",
+            "CTO": "Hello! I'm Alex, the CTO of Venture Builder AI. How can I help you with our technical initiatives?",
+            "CFO": "Hello! I'm Maria, the CFO of Venture Builder AI. What financial insights can I provide for you?"
         }
 
             
@@ -324,11 +594,29 @@ class DialogueSystem:
         }]
         
         print(f"[DialogueSystem] Dialogue started with {npc_role}")
+        
+        # Start voice assistant if available
+        if self.voice_assistant:
+            try:
+                self.voice_assistant.start()
+                # Set the NPC voice configuration
+                self.voice_assistant.set_npc(npc_role)
+                print("[DialogueSystem] Voice assistant started")
+            except Exception as e:
+                print(f"[DialogueSystem] Voice assistant start failed: {e}")
 
     def send_message(self):
         if not self.conversation_history:
             print("[DialogueSystem] No conversation history to send.")
             return
+
+        # Prevent multiple AI calls
+        if self.ai_processing:
+            print("[DialogueSystem] AI already processing, ignoring new request")
+            return
+            
+        self.ai_processing = True
+        print("[DialogueSystem] Starting AI processing...")
 
         try:
             response = client.chat.completions.create(
@@ -352,10 +640,20 @@ class DialogueSystem:
             # Set the NPC message with white text color
             self.npc_message = ai_message
             
+            # Pass the full character context to voice assistant
+            if self.voice_assistant and self.current_system_prompt:
+                self.voice_assistant.set_character_context(self.current_npc, self.current_system_prompt)
+            
+            # Speak the NPC response using voice assistant
+            self.speak_npc_response(ai_message)
+            
             print(f"[DialogueSystem] NPC says: {self.npc_message}")
         except Exception as e:
             self.npc_message = "I apologize, but I'm having trouble connecting to our systems right now."
             print(f"[DialogueSystem] Error: {e}")
+        finally:
+            self.ai_processing = False
+            print("[DialogueSystem] AI processing completed")
 
     def render(self):
         if not self.active:
@@ -367,12 +665,18 @@ class DialogueSystem:
             box_height = 200
             box_y = WINDOW_HEIGHT - box_height - 20
             
-            # Make the background MUCH darker - almost black with some transparency
-            box_color = (0, 0, 0, 230)  # Changed to very dark, mostly opaque background
+            # Make the background change color based on speaking state
+            if self.npc_speaking:
+                box_color = (100, 0, 0, 230)  # Red background when NPC is speaking
+                border_color = (255, 100, 100, 255)  # Red border when speaking
+            else:
+                box_color = (0, 0, 0, 230)  # Dark background normally
+                border_color = (255, 255, 255, 255)  # White border normally
+                
             pygame.draw.rect(self.ui_surface, box_color, (20, box_y, WINDOW_WIDTH - 40, box_height))
             
-            # White border
-            pygame.draw.rect(self.ui_surface, (255, 255, 255, 255), (20, box_y, WINDOW_WIDTH - 40, box_height), 2)
+            # Border
+            pygame.draw.rect(self.ui_surface, border_color, (20, box_y, WINDOW_WIDTH - 40, box_height), 2)
 
             # Render ALL text in pure white (255, 255, 255)
             # Quit instruction
@@ -388,6 +692,64 @@ class DialogueSystem:
                 input_prompt = "> " + self.user_input + "_"
                 input_surface = self.font.render(input_prompt, True, (255, 255, 255))
                 self.ui_surface.blit(input_surface, (40, box_y + box_height - 40))
+
+            # Voice button (if available)
+            if self.voice_assistant:
+                # Draw voice button
+                if self.npc_speaking:
+                    button_color = (100, 100, 100)  # Gray when NPC is speaking
+                elif self.voice_recording:
+                    button_color = (255, 100, 100)  # Red when recording
+                elif self.voice_button_hover:
+                    button_color = (100, 200, 255)  # Lighter blue on hover
+                else:
+                    button_color = self.voice_button_color  # Normal blue
+                
+                # Draw circular button
+                pygame.draw.circle(
+                    self.ui_surface, 
+                    button_color, 
+                    (self.voice_button_rect.centerx, self.voice_button_rect.centery), 
+                    25
+                )
+                
+                # Draw microphone icon (simple circle with dot)
+                pygame.draw.circle(
+                    self.ui_surface, 
+                    (255, 255, 255), 
+                    (self.voice_button_rect.centerx, self.voice_button_rect.centery), 
+                    8
+                )
+                
+                # Draw button border
+                pygame.draw.circle(
+                    self.ui_surface, 
+                    (255, 255, 255), 
+                    (self.voice_button_rect.centerx, self.voice_button_rect.centery), 
+                    25, 
+                    2
+                )
+                
+                # Voice status text
+                voice_status_text = f"Voice: {self.voice_status}"
+                voice_status_surface = self.font.render(voice_status_text, True, (255, 255, 255))
+                self.ui_surface.blit(voice_status_surface, (WINDOW_WIDTH - 200, box_y + 10))
+                
+                # Voice instructions
+                if self.voice_recording:
+                    voice_instruction = "Click to stop recording"
+                    voice_color = (255, 255, 0)  # Yellow for recording
+                else:
+                    voice_instruction = "Click to start voice input"
+                    voice_color = (0, 255, 0)  # Green for ready
+                
+                voice_instruction_surface = self.font.render(voice_instruction, True, voice_color)
+                self.ui_surface.blit(voice_instruction_surface, (WINDOW_WIDTH - 200, box_y + 35))
+            else:
+                # No voice available
+                no_voice_text = "Voice: Not available"
+                no_voice_surface = self.font.render(no_voice_text, True, (128, 128, 128))
+                self.ui_surface.blit(no_voice_surface, (WINDOW_WIDTH - 200, box_y + 10))
 
         # Convert surface to OpenGL texture
         texture_data = pygame.image.tostring(self.ui_surface, "RGBA", True)
@@ -437,11 +799,38 @@ class DialogueSystem:
             # Check for Shift+Q to exit chat
             keys = pygame.key.get_pressed()
             if keys[pygame.K_LSHIFT] and event.key == pygame.K_q:
+                # Stop all voice activities with enhanced interruption
+                if self.voice_assistant:
+                    self.voice_assistant.interrupt()  # Enhanced interruption with audio buffer clearing
+                    self.voice_assistant.stop()
+                if self.voice_recording:
+                    self.stop_voice_recording()
+                self.npc_speaking = False
+                self.ai_processing = False
                 self.active = False
                 self.input_active = False
-                print("[DialogueSystem] Chat ended")
+                print("[DialogueSystem] Chat ended - all voice activities stopped with enhanced interruption")
                 # Return both the command and the initial position
                 return {"command": "move_player_back", "position": self.initial_player_pos}
+
+            # Voice recording controls
+            if event.key == pygame.K_v and self.voice_assistant:
+                # Don't allow voice recording when NPC is speaking
+                if self.npc_speaking:
+                    return
+                    
+                if not self.voice_recording:
+                    self.start_voice_recording()
+                else:
+                    self.stop_voice_recording()
+                return
+                
+            # Interrupt NPC speech with any key
+            if self.npc_speaking and self.voice_assistant:
+                self.voice_assistant.interrupt()
+                self.npc_speaking = False
+                print("[DialogueSystem] NPC speech interrupted")
+                return
 
             if event.key == pygame.K_RETURN and self.user_input.strip():
                 print(f"[DialogueSystem] User said: {self.user_input}")
@@ -456,7 +845,8 @@ class DialogueSystem:
                 self.send_message()
             elif event.key == pygame.K_BACKSPACE:
                 self.user_input = self.user_input[:-1]
-            elif event.unicode.isprintable():
+            elif event.unicode.isprintable() and not self.voice_recording:
+                # Only add text input when not voice recording
                 self.user_input += event.unicode
 
 class World:
@@ -710,9 +1100,15 @@ class NPC:
         if role == "HR":
             self.clothes_primary = (0.8, 0.2, 0.2)    # Bright red
             self.clothes_secondary = (0.6, 0.15, 0.15) # Darker red
-        else:  # CEO
+        elif role == "CEO":
             self.clothes_primary = (0.2, 0.3, 0.8)    # Bright blue
             self.clothes_secondary = (0.15, 0.2, 0.6)  # Darker blue
+        elif role == "CTO":
+            self.clothes_primary = (0.2, 0.8, 0.2)    # Bright green
+            self.clothes_secondary = (0.15, 0.6, 0.15) # Darker green
+        elif role == "CFO":
+            self.clothes_primary = (0.8, 0.8, 0.2)    # Bright yellow
+            self.clothes_secondary = (0.6, 0.6, 0.15)  # Darker yellow
 
     def draw(self):
         glPushMatrix()
@@ -852,6 +1248,8 @@ class Game3D:
         self.dialogue = DialogueSystem()
         self.hr_npc = NPC(-3.3, 0, -2, "HR")  # Moved beside the desk
         self.ceo_npc = NPC(3.3, 0, 1, "CEO")  # Moved beside the desk
+        self.cto_npc = NPC(-3.3, 0, 2, "CTO")  # Added CTO
+        self.cfo_npc = NPC(3.3, 0, -2, "CFO")  # Added CFO
         self.interaction_distance = 2.0
         self.last_interaction_time = 0
 
@@ -903,12 +1301,28 @@ class Game3D:
                             result = self.dialogue.handle_input(event)
                             if isinstance(result, dict) and result.get("command") == "move_player_back":
                                 # Move player away from the current NPC
-                                current_npc = self.hr_npc if self.dialogue.current_npc == "HR" else self.ceo_npc
+                                npc_map = {
+                                    "HR": self.hr_npc,
+                                    "CEO": self.ceo_npc,
+                                    "CTO": self.cto_npc,
+                                    "CFO": self.cfo_npc
+                                }
+                                current_npc = npc_map.get(self.dialogue.current_npc, self.hr_npc)
                                 self.move_player_away_from_npc(current_npc.pos)
                                 
                     elif event.type == pygame.MOUSEMOTION:
                         x, y = event.rel
                         self.player.update_rotation(x, y)
+                        
+                        # Handle mouse motion for dialogue UI
+                        if self.dialogue.active:
+                            self.dialogue.handle_mouse_motion(event.pos)
+                            
+                    elif event.type == pygame.MOUSEBUTTONDOWN:
+                        # Handle mouse clicks for dialogue UI
+                        if self.dialogue.active:
+                            if self.dialogue.handle_mouse_click(event.pos):
+                                continue  # Don't process other interactions if voice button was clicked
 
                 # Handle keyboard input for movement (keep this blocked during dialogue)
                 if not self.dialogue.active:
@@ -921,22 +1335,23 @@ class Game3D:
                 # Check NPC interactions
                 current_time = time.time()
                 if current_time - self.last_interaction_time > 0.5:  # Cooldown on interactions
-                    # Check distance to HR NPC
-                    dx = self.player.pos[0] - self.hr_npc.pos[0]
-                    dz = self.player.pos[2] - self.hr_npc.pos[2]
-                    hr_distance = math.sqrt(dx*dx + dz*dz)
+                    # Check distance to all NPCs
+                    npcs = [
+                        (self.hr_npc, "HR"),
+                        (self.ceo_npc, "CEO"),
+                        (self.cto_npc, "CTO"),
+                        (self.cfo_npc, "CFO")
+                    ]
                     
-                    # Check distance to CEO NPC
-                    dx = self.player.pos[0] - self.ceo_npc.pos[0]
-                    dz = self.player.pos[2] - self.ceo_npc.pos[2]
-                    ceo_distance = math.sqrt(dx*dx + dz*dz)
-                    
-                    if hr_distance < self.interaction_distance and not self.dialogue.active:
-                        self.dialogue.start_conversation("HR", self.player.pos)
-                        self.last_interaction_time = current_time
-                    elif ceo_distance < self.interaction_distance and not self.dialogue.active:
-                        self.dialogue.start_conversation("CEO", self.player.pos)
-                        self.last_interaction_time = current_time
+                    for npc, role in npcs:
+                        dx = self.player.pos[0] - npc.pos[0]
+                        dz = self.player.pos[2] - npc.pos[2]
+                        distance = math.sqrt(dx*dx + dz*dz)
+                        
+                        if distance < self.interaction_distance and not self.dialogue.active:
+                            self.dialogue.start_conversation(role, self.player.pos)
+                            self.last_interaction_time = current_time
+                            break
 
                 # Clear the screen and depth buffer
                 glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
@@ -953,6 +1368,8 @@ class Game3D:
                 self.world.draw()
                 self.hr_npc.draw()
                 self.ceo_npc.draw()
+                self.cto_npc.draw()
+                self.cfo_npc.draw()
 
                 # Restore the matrix
                 glPopMatrix()
